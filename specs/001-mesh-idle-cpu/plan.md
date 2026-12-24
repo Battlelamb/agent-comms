@@ -15,3 +15,6 @@
 
 ## Rollback
 Reinstall the published 11.4.0 package. No stored data or wire format changes.
+
+## Related fix, and the larger cause
+A profile made separately the same day puts 85% of a live copy's CPU time in `HubSession::spawn_event_loop`: it read the whole hub directory once per advert in a frame instead of once per frame. That is fixed in another branch, `fix/directory-pass-per-frame` (95e570f). The two changes here are additions to it, for the signature checks that remain. Next step: measure all three together against a hub before keeping these.
