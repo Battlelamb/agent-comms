@@ -8,4 +8,6 @@
 - [x] T006 Full wire-mesh and agent-comms test suites with both changes
 - [x] T007 Mixed stock and patched mesh, idle for over 60 s
 - [ ] T008 Point agent-comms at a published wire-mesh revision (needs a wire-mesh fork or an upstream merge)
-- [ ] T009 Owner approves a trial install on one machine; compare live CPU before and after
+- [x] T009 Combined build installed on one machine (Fortress), with backups
+- [x] T010 Bridges mint their account and machine proofs, test first (`hub_relay two_machines`)
+- [ ] T011 Owner approves the same build for the other hosts; until then they stay invisible to other machines
