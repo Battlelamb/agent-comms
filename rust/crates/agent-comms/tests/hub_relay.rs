@@ -8,7 +8,11 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use agent_comms::bridge_mesh::{
+    BridgeFirstContactPort, BridgeHubUrl, BridgeMeshOptions, create_bridge_mesh,
+};
 use agent_comms::mesh::hub_link::{HubLink, HubLinkOptions, HubLinkSession};
+use agent_comms::mesh::hub_session::{HubSession, HubSessionDeps};
 use agent_comms::mesh::ws_dial::{
     WS_CONNECT_TIMEOUT_MS, assert_ws_url, connect_ws_url, connect_ws_url_with_timeout,
 };
@@ -20,6 +24,7 @@ use agent_comms::mesh::{
 use agent_comms::std_host::StdHost;
 use agent_comms_core::agent_registry::RegisterAgentInput;
 use agent_comms_core::identity::generate_identity;
+use agent_comms_core::identity_store::IdentitySlot;
 use agent_comms_core::membership_proof::mint_membership_proof;
 use agent_comms_core::mesh_node::MeshNodeOptions;
 use agent_comms_core::ordered_json::hex_encode_lower;
@@ -35,7 +40,9 @@ use wire_mesh_core::ports::Identity;
 use wire_mesh_wire::identity::{DeviceId, IdentityKey};
 use wire_mesh_wire::management::{ManageCommand, ManageOk, ManageOutcome, ManageParams};
 use wire_mesh_wire::tokens::{CapabilityScope, CapabilityVerb};
-use wire_mesh_wire::transport::{GossipFrame, PeerAdvert, RelayConnectFrame, RelayDataFrame};
+use wire_mesh_wire::transport::{
+    GossipFrame, PeerAdvert, PingFrame, RelayConnectFrame, RelayDataFrame,
+};
 use wire_mesh_wire::value::{CanonicalMap, CborValue};
 use wire_mesh_wire::{Frame, decode_frame, encode_frame};
 
@@ -1349,4 +1356,136 @@ async fn principal_membership_proof_admits_remote_peers_over_hub_gossip() {
     node_a.shutdown().await;
     node_b.shutdown().await;
     public_hub.stop().await;
+}
+
+/// Two bridges with a data directory each stand for two machines that trust only each other's
+/// machine id, so each has to carry a machine proof it minted by itself.
+#[tokio::test]
+async fn bridges_on_two_machines_admit_each_other_by_machine_trust_alone() {
+    let (hub_id, _, _) = wire_id(&StdHost::new());
+    let hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start hub");
+    let root = std::env::temp_dir().join(format!("ac-machine-trust-{}", std::process::id()));
+    let mut bridges = Vec::new();
+    for name in ["machine-a", "machine-b"] {
+        let dir = root.join(name);
+        std::fs::create_dir_all(&dir).expect("data dir");
+        let slot = IdentitySlot {
+            harness: "mcp".to_owned(),
+            cwd: dir.display().to_string(),
+            data_dir: Some(dir.display().to_string()),
+            dir: None,
+            agent_session_id: None,
+            stream_id: None,
+        };
+        let bridge = create_bridge_mesh(
+            &slot,
+            BridgeMeshOptions {
+                coordinator_port: Some(free_port().await),
+                hub_url: BridgeHubUrl::Custom(hub.addresses()[0].clone()),
+                first_contact_port: BridgeFirstContactPort::Disabled,
+                presence_readvertise_interval_ms: Some(FAST_GOSSIP_INTERVAL_MS),
+                enable_version_check: false,
+                ..BridgeMeshOptions::default()
+            },
+        )
+        .expect("bridge");
+        bridge.node.init().await.expect("init");
+        register_visible(&bridge.node, name, 4501.0).await;
+        bridges.push(bridge);
+    }
+    let (a, b) = (&bridges[0], &bridges[1]);
+    assert_ne!(a.machine_id, b.machine_id);
+    a.node
+        .add_trusted_gateway_machine(&b.machine_id)
+        .await
+        .expect("a trusts b's machine");
+    b.node
+        .add_trusted_gateway_machine(&a.machine_id)
+        .await
+        .expect("b trusts a's machine");
+
+    let sees = |x: &NativeMeshNode, y: &NativeMeshNode| {
+        x.list_agents(x.peer_id())
+            .iter()
+            .any(|agent| agent.id == y.peer_id())
+    };
+    wait_until(
+        || async { sees(&a.node, &b.node) && sees(&b.node, &a.node) },
+        "bridges admit each other by machine trust",
+    )
+    .await;
+
+    a.shutdown().await;
+    b.shutdown().await;
+    hub.stop().await;
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn hub_session_answers_a_frame_of_many_adverts_with_one_directory_pass() {
+    const PEERS: usize = 24;
+    let host = StdHost::new();
+    let (hub_id, _, _) = wire_id(&host);
+    let hub = RelayServer::start(RelayServerOptions::new(
+        LOOPBACK,
+        hub_id,
+        Arc::new(|_| true),
+        Arc::new(|_| {}),
+    ))
+    .await
+    .expect("start hub");
+    let hub_url = hub.addresses()[0].clone();
+
+    // The hub hands a newcomer everything it knows in one catch-up frame.
+    let mut peers = Vec::with_capacity(PEERS);
+    for _ in 0..PEERS {
+        peers.push(signed_advert(wire_id(&host).0.as_ref()).await);
+    }
+    let mut neighbour = RawWsClient::connect(&hub_url).await;
+    neighbour
+        .send_frame_cbor(&Frame::Gossip(GossipFrame { peers }))
+        .await;
+    neighbour.send_frame_cbor(&Frame::Ping(PingFrame)).await;
+    let ServerWsMsg::Binary(pong) = neighbour.next_message().await else {
+        panic!("expected the hub to answer the ping");
+    };
+    assert!(matches!(decode_frame(&pong), Ok(Frame::Pong(_))));
+
+    let passes = Arc::new(Mutex::new(Vec::new()));
+    let seen = Arc::clone(&passes);
+    let (wire_identity, own_device, _) = wire_id(&host);
+    let session = HubSession::new(HubSessionDeps {
+        own_device,
+        room_join_approval_timeout_ms: SHORT_REQUEST_TIMEOUT_MS,
+        wire_identity,
+        clock: Arc::new(SystemClock),
+        callbacks: Arc::new(Mutex::new(NativeMeshCallbacks::default())),
+        is_shutting_down: Arc::new(|| false),
+        advertised_addresses: Arc::new(Vec::new),
+        is_trusted: Arc::new(|_| false),
+        admit_directory: Arc::new(move |entries| {
+            seen.lock().unwrap().push(entries.len());
+            Box::pin(async { Vec::new() })
+        }),
+        on_revocations: Arc::new(|_| {}),
+        on_error: Arc::new(|_| {}),
+    });
+    session.connect(&hub_url).await.expect("connect");
+    wait_until(
+        || async { !passes.lock().unwrap().is_empty() },
+        "the hub session reads its directory",
+    )
+    .await;
+    tokio::time::sleep(Duration::from_millis(FAST_GOSSIP_INTERVAL_MS)).await;
+    assert_eq!(*passes.lock().unwrap(), vec![PEERS]);
+
+    session.disconnect().await;
+    hub.stop().await;
 }

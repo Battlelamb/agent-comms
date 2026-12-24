@@ -6,7 +6,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex, OnceLock, Weak};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use agent_comms_core::agent_registry::{AgentUpdatePatch, RegisterAgentInput};
 use agent_comms_core::comms_store::{
@@ -26,7 +26,11 @@ use agent_comms_core::hub_forwarding::{HubForwardDecision, plan_hub_forwarding};
 use agent_comms_core::identity::PeerIdentity;
 use agent_comms_core::identity_store::CapabilityTokenData;
 use agent_comms_core::lan_web_uis::LanWebUiEntry;
-use agent_comms_core::membership_proof::{MembershipProofVerdict, verify_membership_proof};
+use agent_comms_core::machine_identity::{MachineIdentityOptions, load_or_create_machine_identity};
+use agent_comms_core::membership_proof::{
+    MembershipProofVerdict, mint_membership_proof, verify_membership_proof,
+};
+use agent_comms_core::membership_proofs::PROOF_REFRESH_INTERVAL_MS;
 use agent_comms_core::mesh_graph::{
     MeshGraph, TracePathRoute, compute_mesh_graph_from_adverts, format_mesh_trace_result_json,
     not_connected_trace_result, plan_trace_mesh_path,
@@ -56,6 +60,7 @@ use agent_comms_core::tool_format::{
     CommsResult, ListenerInfoInput, MeshTraceResultInput, PendingConnectionInput,
     PendingRoomJoinInput, format_internal_error,
 };
+use agent_comms_core::user_identity::{UserIdentityOptions, load_or_create_user_identity};
 use agent_comms_core::wire_mesh_bridge::{cose_sign1_from_token_data, token_data_from_cose_sign1};
 use agent_comms_types::errors::CODE_INVALID_NAME;
 use agent_comms_types::{
@@ -228,6 +233,8 @@ struct AcceptOptions {
     requires_approval: bool,
     machine_local: bool,
 }
+
+const PROOF_REFRESH_INTERVAL: Duration = Duration::from_millis(PROOF_REFRESH_INTERVAL_MS);
 
 const DATA_SERVER_ACCEPT: AcceptOptions = AcceptOptions {
     policy: None,
@@ -4083,6 +4090,56 @@ impl NativeMeshNode {
         }
     }
 
+    /// Mints this device's account and machine proofs, which peers that trust the account or the
+    /// machine need before they admit it. Returns when, or `None` if it failed and is to be retried.
+    async fn mint_group_proofs(&self) -> Option<Instant> {
+        let config = &self.inner.config;
+        if config.user_principal_id.is_none() || config.machine_id.is_none() {
+            return Some(Instant::now()); // not a bridge: it has no account or machine of its own
+        }
+        let minted = async {
+            let (host, dir) = {
+                let state = self.lock_state();
+                (
+                    state.host.clone(),
+                    state.node.effective_slot().data_dir.clone(),
+                )
+            };
+            // Read each time: joining another account replaces the key while the bridge runs.
+            let user = load_or_create_user_identity(
+                &host,
+                Some(&UserIdentityOptions { dir: dir.clone() }),
+            )
+            .map_err(|e| e.to_string())?
+            .to_wire_mesh_identity()
+            .map_err(|e| e.to_string())?;
+            let machine =
+                load_or_create_machine_identity(&host, Some(&MachineIdentityOptions { dir }))
+                    .map_err(|e| e.to_string())?
+                    .to_wire_mesh_identity()
+                    .map_err(|e| e.to_string())?;
+            let device = device_id_from_hex(self.peer_id()).ok_or("peer id is not a device id")?;
+            let principal_proof = mint_membership_proof(&user, &SystemClock, &host, device)
+                .await
+                .map_err(|e| e.to_string())?;
+            let machine_proof = mint_membership_proof(&machine, &SystemClock, &host, device)
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok::<_, String>((principal_proof, machine_proof))
+        }
+        .await;
+        match minted {
+            Ok((principal, machine)) => {
+                self.set_membership_proofs(Some(principal), Some(machine));
+                Some(Instant::now())
+            }
+            Err(err) => {
+                self.emit_error(&err);
+                None
+            }
+        }
+    }
+
     fn start_gossip_timer_if_enabled(&self) {
         if !self.inner.config.enable_gossip_interval {
             return;
@@ -4093,10 +4150,14 @@ impl NativeMeshNode {
             let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await;
+            let mut proofs_minted_at = me.mint_group_proofs().await;
             loop {
                 ticker.tick().await;
                 if me.lock_state().node.is_shut_down() {
                     break;
+                }
+                if proofs_minted_at.is_none_or(|at| at.elapsed() >= PROOF_REFRESH_INTERVAL) {
+                    proofs_minted_at = me.mint_group_proofs().await;
                 }
                 me.trigger_gossip_readvertise().await;
             }

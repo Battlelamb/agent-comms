@@ -1,7 +1,7 @@
 #!/usr/bin/env node
 // Measures the CPU an idle agent-comms mesh uses. Run it in its own network namespace:
 //   unshare -rn sh -c 'ip link set lo up && node bench-idle-cpu.mjs <binary[,binary2]> <agents> [settle_s] [measure_s]'
-import { spawn } from "node:child_process";
+import { execSync, spawn } from "node:child_process";
 import { mkdtempSync, mkdirSync, readFileSync } from "node:fs";
 import { networkInterfaces, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -27,7 +27,7 @@ for (let i = 0; i < Number(count); i++) {
   mkdirSync(home);
   const kid = spawn(bins[i % bins.length], ["bridge", "mcp"], {
     cwd: home,
-    env: { PATH: process.env.PATH, HOME: home, AGENT_COMMS_DATA_DIR: join(home, "data") },
+    env: { PATH: process.env.PATH, HOME: home, AGENT_COMMS_DATA_DIR: join(home, "data"), ...(process.env.AGENT_COMMS_HUB_URL ? { AGENT_COMMS_HUB_URL: process.env.AGENT_COMMS_HUB_URL } : {}) },
     stdio: ["pipe", "pipe", "ignore"],
   });
   kid.replies = "";
@@ -38,6 +38,17 @@ for (let i = 0; i < Number(count); i++) {
   kid.rpc = rpc;
   kids.push(kid);
   await sleep(150);
+}
+if (process.env.AGENT_COMMS_HUB_URL) {
+  // A store joins the hub only once it trusts some remote device: each agent trusts its neighbour.
+  const call = async (k, id, args) => {
+    k.rpc({ id, method: "tools/call", params: { name: "comms", arguments: args } });
+    for (let t = 0; t < 100 && !k.replies.includes(`"id":${id},`); t++) await sleep(100);
+    return k.replies;
+  };
+  const ids = await Promise.all(kids.map(async (k) => (await call(k, 10, { action: "whoami" })).match(/\b[0-9a-f]{64}\b/)?.[0]));
+  if (ids.some((id) => !id)) throw new Error("no device id in whoami");
+  await Promise.all(kids.map((k, i) => call(k, 11, { action: "gateway_trust", device: ids[(i + 1) % ids.length] })));
 }
 await sleep(Number(settle) * 1000);
 if (kids.some((k) => k.exitCode !== null)) throw new Error("an agent exited during settle");
@@ -51,6 +62,8 @@ kids.at(-1).replies = "";
 kids.at(-1).rpc({ id: 2, method: "tools/call", params: { name: "comms", arguments: { action: "list_agents" } } });
 await sleep(1500);
 const listing = kids.at(-1).replies;
+const hubPort = process.env.AGENT_COMMS_HUB_URL ? new URL(process.env.AGENT_COMMS_HUB_URL).port : null;
+const hubSessions = hubPort ? Number(execSync(`ss -tnH state established "sport = :${hubPort}" | wc -l`)) : 0;
 for (const k of kids) k.kill("SIGTERM");
 console.log(JSON.stringify({
   agents: kids.length,
@@ -58,6 +71,7 @@ console.log(JSON.stringify({
   max_cpu_pct: +Math.max(...pct).toFixed(2),
   startup_cpu_s: +c0.reduce((a, b) => a + b, 0).toFixed(2),
   writes_per_s: +wps.toFixed(1),
+  hub_sessions: hubSessions,
   seen_active: (listing.match(/\\"a\d+ \(mcp\)\\"\s+mcp\s+active/g) ?? []).length,
   seen_other_status: (listing.match(/\\"a\d+ \(mcp\)\\"\s+mcp\s+(?!active)\w+/g) ?? []).length,
 }));
